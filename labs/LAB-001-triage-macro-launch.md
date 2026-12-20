@@ -24,11 +24,11 @@ l'intégration**, soit lors des toutes premières heures de supervision.
 Ce détail compte : l'EDR ne dispose d'aucun historique antérieur à son déploiement, ce
 qui limite d'emblée le périmètre de toute conclusion.
 
-![Inventaire des appareils — W10-1 intégré, niveau de risque Moyen](screenshots/lab001-01-inventaire-appareil.png)
+![Inventaire des appareils — W10-1 intégré, niveau de risque Moyen](/screenshots/lab001-01-inventaire-appareil.png)
 
 *Inventaire Defender : la machine `w10-1` supervisée, classée au niveau de risque Moyen.*
 
-![Vue d'ensemble de W10-1 — comptes soc-test01 et administrateur](screenshots/lab001-02-vue-ensemble-w10.png)
+![Vue d'ensemble de W10-1 — comptes soc-test01 et administrateur](/screenshots/lab001-02-vue-ensemble-w10.png)
 
 *Vue d'ensemble de la machine : deux comptes actifs, `soc-test01` et `administrateur` —
 ce dernier intervient dans l'analyse de l'élévation UAC (§7).*
@@ -351,4 +351,3 @@ DeviceProcessEvents
           InitiatingProcessFileName
 | order by Timestamp desc
 ```
-
