@@ -7,6 +7,10 @@ Ce dépôt documente la mise en œuvre et l'exploitation d'un EDR d'entreprise d
 laboratoire personnel, avec la démarche d'un analyste SOC : investigation méthodique,
 verdict motivé, réduction du bruit et détection documentée.
 
+> Ce lab complète le lab SIEM [`soc-home-lab`](https://github.com/Waheed-Nasiri/soc-home-lab)
+> (Splunk + Sysmon + SOAR), construit sur la même infrastructure. Les deux permettent de
+> comparer, sur une même attaque, ce que voit un SIEM et ce que voit un EDR.
+
 ---
 
 ## Environnement
@@ -33,21 +37,27 @@ est donc analysable sous les deux angles.
 defender-edr-lab/
 ├── README.md
 ├── labs/
-│   └── LAB-001-triage-macro-launch.md
+│   ├── LAB-001-triage-macro-launch.md
+│   └── LAB-002-lsass-baseline-detection.md
+├── screenshots/
+│   ├── lab001-01-inventaire-appareil.png
+│   ├── lab001-02-vue-ensemble-w10.png
+│   ├── lab002-01-cartographie-actiontype.png
+│   └── lab002-02-acces-lsass-desiredaccess.png
 ├── queries/
 │   └── (recueil de requêtes KQL commentées)
-├── detections/
-│   └── (règles de détection personnalisées, export JSON)
-└── screenshots/
+└── detections/
+    └── (règles de détection personnalisées, export JSON)
 ```
 
 ---
 
 ## Travaux réalisés
 
-| Référence | Sujet | Verdict |
-|---|---|---|
-| [LAB-001](labs/LAB-001-triage-macro-launch.md) | Triage de l'alerte *Attempted macro launch using a scripting interpreter* | Activité bénigne — cause racine identifiée et corrigée |
+| Référence | Tactique MITRE | Sujet | Verdict |
+|---|---|---|---|
+| [LAB-001](labs/LAB-001-triage-macro-launch.md) | Execution (T1059.001) | Triage de l'alerte *Attempted macro launch using a scripting interpreter* | Activité bénigne — cause racine identifiée et corrigée |
+| [LAB-002](labs/LAB-002-lsass-baseline-detection.md) | Credential Access (T1003.001) | Ligne de base et détection des accès à LSASS | Aucun accès malveillant — règle de détection dérivée |
 
 ---
 
@@ -56,7 +66,7 @@ defender-edr-lab/
 Chaque lab suit la même structure :
 
 1. **Contexte** — ce qui est supervisé, depuis quand
-2. **Alerte** — ce que l'outil a remonté
+2. **Alerte / objectif** — ce que l'outil a remonté, ou la question posée
 3. **Investigation** — les requêtes exécutées et ce qu'elles ont écarté
 4. **Chronologie** — les faits établis, horodatés
 5. **Verdict** — classification et justification
