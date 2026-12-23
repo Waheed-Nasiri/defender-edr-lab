@@ -1,291 +1,39 @@
-# LAB-001 — Triage de l'alerte « Attempted macro launch using a scripting interpreter »
+# LAB-002 — Accès à LSASS : ligne de base et détection (T1003.001)
 
-**Date de l'alerte** : 16 décembre 2026, 02:23:28 (heure locale)
 **Machine** : `W10-1` (Windows 10, jointe au domaine `esdown.local`)
 **Outil** : Microsoft Defender for Endpoint Plan 2
+**Tactique MITRE** : Credential Access — **T1003.001** (LSASS Memory)
 **Analyste** : Waheed Nasiri
 
 | | |
 |---|---|
-| **Gravité** | Moyenne |
-| **Catégorie** | Execution |
-| **État initial** | Nouveau / Détecté |
-| **Verdict final** | **Activité bénigne** — faux positif d'origine identifiée |
-| **Durée de l'investigation** | ~45 minutes |
+| **Objectif** | Établir la ligne de base des accès légitimes à LSASS et en dériver une règle de détection |
+| **Méthode** | Analyse de la télémétrie EDR native, sans génération d'attaque |
+| **Référence croisée** | Règle Sigma `T1003.001_lsass_memory_read.yml` (lab Splunk + Sysmon, nov. 2026) |
 
 ---
 
-## 1. Contexte
+## 1. Objectif du lab
 
-Le poste `W10-1` a été intégré à Defender for Endpoint le 16 décembre 2026 vers 00:03,
-par script local en connectivité standard. L'alerte est survenue **2 h 20 après
-l'intégration**, soit lors des toutes premières heures de supervision.
+Le vol d'identifiants par lecture de la mémoire de `lsass.exe` est l'une des techniques
+les plus courantes en post-exploitation (Mimikatz, comsvcs.dll MiniDump, ProcDump,
+NetExec/lsassy).
 
-Ce détail compte : l'EDR ne dispose d'aucun historique antérieur à son déploiement, ce
-qui limite d'emblée le périmètre de toute conclusion.
+Ce lab ne vise pas à exécuter l'attaque, mais à répondre à la question de l'analyste :
+**comment distinguer un accès légitime à LSASS d'un accès malveillant ?**
 
-![Inventaire des appareils — W10-1 intégré, niveau de risque Moyen](/screenshots/lab001-01-inventaire-appareil.png)
-
-*Inventaire Defender : la machine `w10-1` supervisée, classée au niveau de risque Moyen.*
-
-![Vue d'ensemble de W10-1 — comptes soc-test01 et administrateur](/screenshots/lab001-02-vue-ensemble-w10.png)
-
-*Vue d'ensemble de la machine : deux comptes actifs, `soc-test01` et `administrateur` —
-ce dernier intervient dans l'analyse de l'élévation UAC (§7).*
+La démarche :
+1. capturer tous les accès réels à LSASS sur la période supervisée ;
+2. les qualifier (ligne de base) ;
+3. identifier le discriminant comportemental ;
+4. écrire la règle de détection correspondante ;
+5. comparer avec la détection obtenue côté SIEM (Splunk + Sysmon) en novembre.
 
 ---
 
-## 2. L'alerte
+## 2. Visibilité de l'EDR
 
-> **Attempted macro launch using a scripting interpreter**
-> Gravité moyenne — catégorie *Execution*
-
-Lue sans contexte, cette alerte décrit le vecteur d'intrusion numéro un en entreprise :
-un document Office piégé qui, à l'ouverture des macros, lance un interpréteur de script
-pour exécuter une charge. C'est le schéma classique du maldoc
-(MITRE **T1566** Phishing → **T1059.001** PowerShell).
-
-Première hypothèse de travail, volontairement pessimiste : **compromission par maldoc**.
-
----
-
-## 3. Investigation
-
-### 3.1 Piège méthodologique rencontré : le fuseau horaire
-
-La chasse avancée stocke les horodatages en **UTC**, alors que le portail les affiche en
-heure locale. L'événement lu à 02:23 à l'écran se trouve à **01:23 UTC** dans les données.
-
-Une première requête bornée sur l'heure affichée n'a donc renvoyé aucun résultat, ce qui
-pouvait faire conclure à tort à un trou de télémétrie.
-
-**Correction retenue** : basculer le portail en UTC et privilégier les fenêtres relatives
-(`ago(7d)`) plutôt que les littéraux `datetime()`.
-
-### 3.2 Recherche de l'origine : mauvaise table
-
-Première tentative, dans la table des créations de processus :
-
-```kql
-DeviceProcessEvents
-| where Timestamp > ago(7d)
-| where ProcessCommandLine has_any ("Invoke-AtomicTest","AtomicRedTeam","Invoke-MalDoc")
-```
-
-**Résultat : vide.**
-
-`DeviceProcessEvents` ne contient que des **créations de processus**. Or une commande
-tapée dans une session PowerShell déjà ouverte ne crée aucun processus. L'information
-existe, mais dans la table des événements comportementaux.
-
-```kql
-DeviceEvents
-| where Timestamp > ago(7d)
-| where ActionType == "PowerShellCommand"
-| extend Commande = tostring(parse_json(AdditionalFields).Command)
-| project Timestamp, DeviceName, Commande,
-          InitiatingProcessFileName, InitiatingProcessCommandLine
-| order by Timestamp asc
-```
-
-**Résultat : 2 393 événements sur 7 jours, pour une seule machine.**
-
-### 3.3 Recherche du dépôt des scripts
-
-```kql
-DeviceFileEvents
-| where Timestamp > ago(7d)
-| where FileName endswith ".ps1"
-| where FileName !startswith "__PSScriptPolicyTest"
-| where FolderPath !startswith @"C:\ProgramData\Microsoft\Windows Defender Advanced Threat Protection"
-| where FolderPath !contains @"\Temp\SDIAG_"
-```
-
-**Résultat : vide.**
-
-Aucun script PowerShell n'a été déposé sur la machine depuis l'intégration. Les fichiers
-du module Atomic Red Team existaient **avant** le déploiement de l'EDR : aucun événement
-`FileCreated` n'a donc pu être généré.
-
-Un résultat vide est un résultat : il établit l'absence de dépôt de charge sur la période
-supervisée.
-
----
-
-## 4. Chronologie reconstituée
-
-Faits établis à partir de la télémétrie, nuit du 16 décembre :
-
-```
-02:19:44   Defender déclenche une investigation automatisée
-           (dépôt des scripts de collecte dans ProgramData)
-
-02:19:55   Collecte en cours, sous le compte SYSTEM :
-  → 02:23:20   Get-NetAdapter, Get-NetRoute, Get-NetNeighbor,
-               Get-NetFirewallRule, Get-Service, Get-Process…
-
-02:23:26   Ouverture d'une session PowerShell interactive
-
-02:23:27   Exécution de Microsoft.PowerShell_profile.ps1
-
-02:23:28   Chargement COMPLET du module Invoke-AtomicRedTeam :
-           Invoke-AtomicTest.ps1      Invoke-MalDoc.ps1
-           Start-AtomicGUI.ps1        New-Atomic.ps1
-           Get-AtomicTechnique.ps1    AtomicClassSchema.ps1
-           Get-PrereqExecutor.ps1     Invoke-CheckPrereqs.ps1
-           Invoke-KillProcessTree.ps1 Invoke-WebRequestVerifyHash.ps1
-           Show-Details.ps1           Write-ExecutionLog.ps1
-           … soit une vingtaine de fichiers en une seconde
-
-02:23:28   PSConsoleHostReadLine + prompt → retour à l'invite
-
-02:23:28   ⚠ ALERTE « Attempted macro launch using a scripting interpreter »
-
-02:23:47   Get-Module | Format-Table → vérification manuelle par l'utilisateur
-```
-
----
-
-## 5. Verdict
-
-**Activité bénigne. Aucune exécution de maldoc, aucune compromission.**
-
-Trois éléments établissent la conclusion :
-
-1. **La densité temporelle.** Une vingtaine de fichiers du même module chargés en une
-   seconde est la signature d'un **import de module**, jamais celle d'une exécution
-   ciblée. Une attaque réelle appelle un ou deux fichiers, espacés, avec des arguments.
-
-2. **La composition de la liste.** `Start-AtomicGUI.ps1` (interface graphique) et
-   `New-Atomic.ps1` (créateur de tests) sont chargés au même instant que
-   `Invoke-MalDoc.ps1`. Aucun attaquant ne lance l'interface graphique d'un framework
-   d'émulation au milieu d'une intrusion.
-
-3. **La suite immédiate.** `PSConsoleHostReadLine` puis `prompt` : la session rend la
-   main à l'invite. Aucune charge n'est exécutée derrière.
-
-**Classification retenue** : activité attendue — test de sécurité.
-
-### Récurrence
-
-La même empreinte se répète **quatre fois** le 16 décembre : 02:23:28, 12:20:24,
-14:50:01 et 15:28:35. L'occurrence de 14:50:01 a pour parent la commande du test de
-détection officiel de Defender — confirmant que **chaque ouverture de session PowerShell
-rejoue le même chargement**.
-
----
-
-## 6. Cause racine
-
-Vérification sur la machine :
-
-```powershell
-PS C:\> Get-Content $PROFILE
-Import-Module C:\atomicredteam\invoke-atomicredteam\Invoke-AtomicRedTeam.psd1
-```
-
-Le profil PowerShell de l'utilisateur importe automatiquement le module Atomic Red Team
-à chaque ouverture de session. Le module contient un fichier nommé `Invoke-MalDoc.ps1`.
-Defender observe un interpréteur de script qui source un fichier portant ce nom et lève
-l'alerte.
-
-**La détection est techniquement correcte. C'est le contexte qui la rend non pertinente.**
-
-### Remédiation
-
-```powershell
-Clear-Content $PROFILE
-```
-
-Le module est désormais chargé à la demande. L'alerte ne se reproduit plus lors des
-ouvertures de session, et les futurs tests d'émulation produiront des résultats non
-ambigus.
-
----
-
-## 7. Anomalie secondaire élucidée : l'arbre de processus rompu
-
-Les sessions PowerShell de 12:20 et 15:28 apparaissaient avec un parent inattendu :
-
-```
-svchost.exe -k netsvcs -p   →   powershell.exe   (compte : administrateur)
-```
-
-Un interpréteur lancé par un hôte de services système sous un compte à privilèges mérite
-une vérification. Hypothèse initiale : tâche planifiée.
-
-Vérification :
-
-```powershell
-PS C:\> Get-ScheduledTask | Where-Object { $_.Actions.Execute -match "powershell" }
-
-TaskName                TaskPath                State
---------                --------                -----
-UninstallSMB1ClientTask \Microsoft\Windows\SMB\ Ready
-UninstallSMB1ServerTask \Microsoft\Windows\SMB\ Ready
-```
-
-Deux tâches Microsoft natives, exécutées avec `-NoProfile` — elles n'auraient pas chargé
-le module. **Hypothèse écartée.**
-
-Explication retenue : **l'élévation UAC**. Un processus lancé via « Exécuter en tant
-qu'administrateur » est créé par le service *Application Information* (AppInfo), hébergé
-dans `svchost.exe -k netsvcs`. Le processus élevé perd donc son parent réel.
-
----
-
-## 8. Enseignements
-
-### 8.1 Un nom de fichier n'est pas une exécution
-
-Voir `Invoke-MalDoc.ps1` dans la télémétrie ne signifie pas qu'un maldoc a été exécuté.
-Un analyste pressé aurait ouvert un incident, isolé la machine et escaladé. L'écart entre
-« un fichier au nom évocateur a été chargé » et « une charge malveillante a été exécutée »
-est exactement ce que le métier consiste à mesurer.
-
-### 8.2 L'élévation UAC casse la filiation des processus
-
-Après une élévation, le parent affiché est le service AppInfo, pas le processus réel.
-Un attaquant ayant obtenu une élévation présente la même apparence. **La filiation ne
-prouve rien après une élévation** : il faut corréler par l'utilisateur, l'horodatage et
-la session.
-
-### 8.3 Un EDR ne voit que depuis son déploiement
-
-Tout artefact antérieur à l'intégration est invisible. C'est la raison pour laquelle une
-réponse à incident sérieuse complète l'EDR par une **collecte forensique disque** : l'EDR
-donne le comportement en direct, le forensic donne l'antériorité.
-
-### 8.4 Le choix de la table conditionne le résultat
-
-`DeviceProcessEvents` ne contient que des créations de processus. Les commandes exécutées
-dans une session ouverte vivent dans `DeviceEvents` (`ActionType == "PowerShellCommand"`).
-Chercher dans la bonne base avec la mauvaise table produit un faux négatif silencieux.
-
-### 8.5 Ordre de grandeur du bruit
-
-**2 393 événements PowerShell en sept jours pour une seule machine**, dont environ 95 %
-générés par l'investigation automatisée de Defender elle-même. Sur un parc de mille
-postes, aucun tri manuel poste par poste n'est envisageable : la chasse doit se faire par
-requête sur l'ensemble de la flotte, et la réduction du bruit est un travail permanent,
-pas une finition.
-
----
-
-## 9. Détails techniques relevés
-
-| Observation | Portée |
-|---|---|
-| `AccountName` est vide pour les événements `PowerShellCommand` | Utiliser `InitiatingProcessAccountName` |
-| `AdditionalFields` est un JSON de structure variable | Ouvrir avec `parse_json()` |
-| Les littéraux `datetime()` en KQL sont en UTC | Préférer les fenêtres relatives `ago()` |
-| `__PSScriptPolicyTest_*.ps1` représente ~85 % des créations de `.ps1` | Fichier témoin écrit par PowerShell — bruit systématique à exclure |
-
----
-
-## Annexe — Requêtes utilisées
-
-### Cartographie de la visibilité de l'EDR
+Cartographie préalable des types d'événements disponibles sur la machine :
 
 ```kql
 DeviceEvents
@@ -294,60 +42,194 @@ DeviceEvents
 | order by Evenements desc
 ```
 
-### Commandes PowerShell exécutées
+![Cartographie des ActionType disponibles sur W10-1](/screenshots/lab002-01-cartographie-actiontype.png)
+
+*Les types d'événements remontés par l'EDR sur la machine — la visibilité réellement
+disponible pour la chasse.*
+
+Types d'action pertinents pour Credential Access, tous présents :
+
+| ActionType | Volume (7 j) | Intérêt |
+|---|---|---|
+| `ReadProcessMemoryApiCall` | 154 | Lecture de mémoire d'un processus |
+| `NtAllocateVirtualMemoryApiCall` | 113 | Allocation mémoire (préalable fréquent d'injection) |
+| `CreateRemoteThreadApiCall` | 33 | Injection de code |
+| `OpenProcessApiCall` | 6 | **Ouverture d'un handle sur un processus** |
+| `ProcessPrimaryTokenModified` | 10 | Manipulation de jeton |
+
+> **Avantage sur Sysmon** : Defender distingue `OpenProcessApiCall` (ouverture du handle)
+> et `ReadProcessMemoryApiCall` (lecture effective). Sysmon ne fournissait que l'ouverture
+> de handle (Event 10). La chaîne d'un dump — ouvrir puis lire — est donc plus finement
+> tracée côté EDR.
+
+---
+
+## 3. Capture des accès à LSASS
 
 ```kql
 DeviceEvents
 | where Timestamp > ago(7d)
-| where ActionType == "PowerShellCommand"
-| extend Commande = tostring(parse_json(AdditionalFields).Command)
-| project Timestamp, DeviceName, Commande,
-          InitiatingProcessFileName, InitiatingProcessCommandLine,
-          InitiatingProcessAccountName
-| order by Timestamp asc
-```
-
-### Dépôt de scripts, hors bruit connu
-
-```kql
-DeviceFileEvents
-| where Timestamp > ago(7d)
-| where FileName endswith ".ps1"
-| where FileName !startswith "__PSScriptPolicyTest"
-| where FolderPath !startswith @"C:\ProgramData\Microsoft\Windows Defender Advanced Threat Protection"
-| where FolderPath !contains @"\Temp\SDIAG_"
-| project Timestamp, ActionType, FileName, FolderPath,
-          InitiatingProcessFileName, InitiatingProcessAccountName
+| where ActionType == "OpenProcessApiCall"
+| where FileName =~ "lsass.exe"
+| extend DesiredAccess = toint(parse_json(AdditionalFields).DesiredAccess)
+| project Timestamp, DesiredAccess, InitiatingProcessFileName, InitiatingProcessAccountName
 | order by Timestamp desc
 ```
 
-### Mesure du bruit avant exclusion
+![Accès à lsass.exe avec le champ DesiredAccess](/screenshots/lab002-02-acces-lsass-desiredaccess.png)
+
+*Les 6 accès à `lsass.exe` sur la période, avec le `DesiredAccess` extrait d'`AdditionalFields`
+et le processus source.*
+
+**Résultat : 6 accès sur 7 jours, deux sources seulement.**
+
+| Processus source | DesiredAccess | Hex | Compte |
+|---|---|---|---|
+| `MsMpEng.exe` | 4112 | `0x1010` | système |
+| `WmiPrvSE.exe` | 5136 | `0x1410` | service réseau |
+
+---
+
+## 4. Ligne de base — qualification
+
+Les deux sources sont légitimes et attendues :
+
+- **`MsMpEng.exe`** est le moteur de Microsoft Defender Antivirus. Il inspecte la mémoire
+  des processus, LSASS compris, dans le cadre de l'analyse en temps réel.
+- **`WmiPrvSE.exe`** est l'hôte des fournisseurs WMI. Il interroge les processus système
+  pour répondre aux requêtes de supervision.
+
+Décodage des droits demandés :
+
+| Valeur | Droits |
+|---|---|
+| `0x1010` | `PROCESS_QUERY_LIMITED_INFORMATION` + `PROCESS_VM_READ` |
+| `0x1410` | les précédents + `PROCESS_QUERY_INFORMATION` |
+
+**Constat central** : les deux accès légitimes contiennent déjà le bit
+`PROCESS_VM_READ` (`0x10`).
+
+C'est précisément le bit identifié comme discriminant dans le lab Splunk de novembre. La
+conclusion est la même sur les deux plateformes : **le droit de lecture mémoire, à lui
+seul, ne suffit pas à qualifier un accès de malveillant** — des processus parfaitement
+normaux le demandent.
+
+---
+
+## 5. Le discriminant
+
+Le vrai discriminant n'est pas le droit demandé isolément, mais **le droit combiné au
+processus source**.
+
+| | Accès légitime | Accès suspect |
+|---|---|---|
+| Processus source | `MsMpEng.exe`, `WmiPrvSE.exe`, autres processus système | `rundll32`, `powershell`, `procdump`, binaire inconnu |
+| DesiredAccess | `0x1010`, `0x1410` | `0x1410`, `0x1438`, `0x1FFFFF` (tous droits) |
+
+Un dump réel se reconnaît à un processus **inattendu** demandant un accès en lecture, ou à
+une demande de **tous les droits** (`0x1FFFFF` / `PROCESS_ALL_ACCESS`).
+
+---
+
+## 6. Règle de détection (KQL)
 
 ```kql
-DeviceProcessEvents
-| where Timestamp > ago(7d)
-| where FileName =~ "powershell.exe"
-| summarize Evenements = count() by InitiatingProcessFileName, InitiatingProcessFolderPath
-| order by Evenements desc
+DeviceEvents
+| where ActionType == "OpenProcessApiCall"
+| where FileName =~ "lsass.exe"
+| extend DesiredAccess = toint(parse_json(AdditionalFields).DesiredAccess)
+// exclusion de la ligne de base légitime
+| where InitiatingProcessFileName !in~ ("MsMpEng.exe","WmiPrvSE.exe","svchost.exe","wininit.exe","csrss.exe")
+// accès avec lecture mémoire, ou tous droits demandés
+| where binary_and(DesiredAccess, 0x10) != 0 or DesiredAccess == 0x1FFFFF
+| project Timestamp, FileName, DesiredAccess, InitiatingProcessFileName,
+          InitiatingProcessFolderPath, InitiatingProcessAccountName
 ```
 
-> **Principe appliqué** : on exclut par **chemin complet**, jamais par nom de fichier.
-> Un binaire malveillant renommé `mssense.exe` passerait au travers d'un filtre par nom.
+**Comportement attendu** : silencieuse tant que seuls des processus système accèdent à
+LSASS ; déclenchée dès qu'un processus hors ligne de base demande un accès en lecture.
 
-### Interpréteurs de script avec arguments suspects
+### Limite connue et durcissement
+
+L'exclusion ci-dessus se fait **par nom de processus**, donc contournable : un attaquant
+qui renomme son binaire `MsMpEng.exe` passerait au travers. Le durcissement — déjà appliqué
+à la règle Sigma de novembre — consiste à exclure par **chemin complet** :
 
 ```kql
-DeviceProcessEvents
+| where InitiatingProcessFolderPath !startswith @"C:\ProgramData\Microsoft\Windows Defender"
+| where InitiatingProcessFolderPath !startswith @"C:\Windows\System32"
+```
+
+---
+
+## 7. Comparaison EDR / SIEM sur la même technique
+
+| Critère | Splunk + Sysmon (nov. 2026) | Defender for Endpoint (déc. 2026) |
+|---|---|---|
+| Événement source | Event 10 — ProcessAccess | `OpenProcessApiCall` + `ReadProcessMemoryApiCall` |
+| Champ clé | `GrantedAccess` | `DesiredAccess` (dans `AdditionalFields`) |
+| Granularité | ouverture de handle seule | ouverture **et** lecture mémoire distinguées |
+| Logique de détection | règle Sigma écrite et durcie à la main | détection native + règle personnalisée KQL |
+| Posture | observation a posteriori | détection, et blocage possible en temps réel |
+| Discriminant retenu | bit `PROCESS_VM_READ` + processus source | identique |
+
+**Enseignement** : les deux plateformes aboutissent au même raisonnement de détection,
+mais l'EDR l'applique nativement et offre une granularité supérieure (séparation
+ouverture / lecture). Le SIEM exige davantage d'ingénierie de détection pour un résultat
+équivalent.
+
+---
+
+## 8. Enseignements
+
+### 8.1 Connaître le normal avant de chercher l'anormal
+
+Impossible de détecter un accès malveillant à LSASS sans connaître d'abord les accès
+légitimes. La ligne de base (`MsMpEng`, `WmiPrvSE`) est le préalable de toute règle : c'est
+ce qu'on exclut pour faire ressortir le reste.
+
+### 8.2 Un droit d'accès ne se lit pas seul
+
+`PROCESS_VM_READ` est présent dans des accès parfaitement légitimes. Un signal n'a de
+valeur qu'en contexte : ici, le droit **croisé au processus source**.
+
+### 8.3 Une règle de détection est silencieuse par nature
+
+Une bonne règle ne produit rien tant que l'environnement est sain. Un résultat vide n'est
+pas un échec : c'est l'état nominal. Elle ne parle que lorsqu'un comportement sort de la
+ligne de base.
+
+### 8.4 Exclure par chemin, jamais par nom
+
+Toute exclusion par nom de fichier est contournable par simple renommage. L'exclusion par
+chemin complet résiste à cette évasion triviale.
+
+---
+
+## Annexe — Requêtes
+
+### Capture des accès LSASS (brut)
+
+```kql
+DeviceEvents
 | where Timestamp > ago(7d)
-| where FileName in~ ("powershell.exe","cmd.exe","wscript.exe","cscript.exe",
-                      "mshta.exe","rundll32.exe","regsvr32.exe")
-| where InitiatingProcessFolderPath !startswith @"C:\Program Files\Windows Defender Advanced Threat Protection"
-| where not(InitiatingProcessFileName =~ "compattelrunner.exe"
-            and InitiatingProcessCommandLine has "appraiser.dll")
-| where ProcessCommandLine has_any ("-enc","EncodedCommand","Bypass","Hidden",
-                                    "DownloadString","DownloadFile","FromBase64String",
-                                    "Invoke-Expression","IEX")
-| project Timestamp, DeviceName, AccountName, FileName, ProcessCommandLine,
-          InitiatingProcessFileName
+| where ActionType == "OpenProcessApiCall"
+| where FileName =~ "lsass.exe"
+| extend DesiredAccess = toint(parse_json(AdditionalFields).DesiredAccess)
+| project Timestamp, DesiredAccess, InitiatingProcessFileName, InitiatingProcessAccountName
 | order by Timestamp desc
+```
+
+### Règle de détection durcie
+
+```kql
+DeviceEvents
+| where ActionType == "OpenProcessApiCall"
+| where FileName =~ "lsass.exe"
+| extend DesiredAccess = toint(parse_json(AdditionalFields).DesiredAccess)
+| where InitiatingProcessFolderPath !startswith @"C:\ProgramData\Microsoft\Windows Defender"
+| where InitiatingProcessFolderPath !startswith @"C:\Windows\System32"
+| where binary_and(DesiredAccess, 0x10) != 0 or DesiredAccess == 0x1FFFFF
+| project Timestamp, FileName, DesiredAccess, InitiatingProcessFileName,
+          InitiatingProcessFolderPath, InitiatingProcessAccountName
 ```
